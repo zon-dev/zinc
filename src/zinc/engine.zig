@@ -880,15 +880,125 @@ pub fn getCatchers(self: *Self) *Catchers {
 /// use middleware to match any route
 pub fn use(self: *Self, handlers: []const HandlerFn) anyerror!void {
     try self.middlewares.?.appendSlice(handlers);
-    try self.router.use(self.middlewares.?.items);
+    try self.router.use(handlers);
 }
 
-// Serve a static file.
+// ---------------------------------------------------------------------------
+// Gin-style direct routing & group methods on Engine
+// ---------------------------------------------------------------------------
+
+pub fn get(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.get(path, handler);
+}
+
+pub fn post(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.post(path, handler);
+}
+
+pub fn put(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.put(path, handler);
+}
+
+pub fn delete(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.delete(path, handler);
+}
+
+pub fn patch(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.patch(path, handler);
+}
+
+pub fn options(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.options(path, handler);
+}
+
+pub fn head(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.head(path, handler);
+}
+
+pub fn connect(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.connect(path, handler);
+}
+
+pub fn trace(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.trace(path, handler);
+}
+
+pub fn add(self: *Self, method: http.Method, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.add(method, path, handler);
+}
+
+pub fn addAny(self: *Self, http_methods: []const http.Method, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.addAny(http_methods, path, handler);
+}
+
+pub fn any(self: *Self, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.router.any(path, handler);
+}
+
+pub fn handle(self: *Self, method: http.Method, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.handle(method, path, handlers);
+}
+
+pub fn getWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.getWith(path, handlers);
+}
+
+pub fn postWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.postWith(path, handlers);
+}
+
+pub fn putWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.putWith(path, handlers);
+}
+
+pub fn deleteWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.deleteWith(path, handlers);
+}
+
+pub fn patchWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.router.patchWith(path, handlers);
+}
+
+/// Return all registered routes (Gin's `r.Routes()`). Caller must call `routes.deinit()`.
+pub fn getRoutes(self: *Self) std.array_list.Managed(*Route) {
+    return self.router.getRoutes();
+}
+
+pub fn group(self: *Self, prefix: []const u8) anyerror!*RouterGroup {
+    return self.router.group(prefix);
+}
+
+/// Register a custom 404 Not Found handler (Gin's `r.NoRoute`).
+pub fn noRoute(self: *Self, handler: HandlerFn) anyerror!void {
+    try self.router.noRoute(handler);
+}
+
+/// Register a custom 405 Method Not Allowed handler (Gin's `r.NoMethod`).
+pub fn noMethod(self: *Self, handler: HandlerFn) anyerror!void {
+    try self.router.noMethod(handler);
+}
+
+/// Register a custom error catcher for any HTTP status.
+pub fn setCatcher(self: *Self, status: http.Status, handler: HandlerFn) anyerror!void {
+    try self.router.setCatcher(status, handler);
+}
+
+// Serve a static file (kept for backward compatibility; prefer `staticFile`).
 pub fn StaticFile(self: *Self, path: []const u8, file_name: []const u8) anyerror!void {
     try self.router.staticFile(path, file_name);
 }
 
+/// Serve a static file.
+pub fn staticFile(self: *Self, path: []const u8, file_name: []const u8) anyerror!void {
+    try self.router.staticFile(path, file_name);
+}
+
 /// Serve a static directory.
+pub fn staticDir(self: *Self, path: []const u8, dir_name: []const u8) anyerror!void {
+    try self.router.staticDir(path, dir_name);
+}
+
+/// Serve a static directory or file.
 pub fn static(self: *Self, path: []const u8, dir_name: []const u8) anyerror!void {
     try self.router.static(path, dir_name);
 }

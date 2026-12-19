@@ -124,13 +124,15 @@ pub fn handleConn(self: *Self, allocator: std.mem.Allocator, conn: std.posix.soc
         .conn = conn,
         .target = parser.target,
         .method = parser.method,
+        .raw_headers = parser.raw_headers,
+        .body = parser.body,
         .head = .{
             .method = parser.method,
             .target = parser.target,
             .version = .@"HTTP/1.1",
             .expect = null,
-            .content_type = null,
-            .content_length = null,
+            .content_type = parser.content_type,
+            .content_length = parser.content_length,
             .transfer_encoding = .none,
             .transfer_compression = .identity,
             .keep_alive = parser.keep_alive,
@@ -160,13 +162,19 @@ pub fn handleConn(self: *Self, allocator: std.mem.Allocator, conn: std.posix.soc
     defer {
         ctx.params.deinit();
         if (ctx.query_map) |*qm| qm.deinit();
+        ctx.deinitOwnedResources();
     }
 
-    const match_route = self.getRoute(parser.method, parser.target) catch |err| {
+    var matched_params: RouteTree.ParamList = .{};
+    const match_route = self.matchRoute(parser.method, parser.target, &matched_params) catch |err| {
         try self.handleError(err, &ctx);
         try ctx.doRequest();
         return;
     };
+
+    for (matched_params.slice()) |p| {
+        try ctx.params.put(p.name, .{ .name = p.name, .value = p.value });
+    }
 
     try match_route.handle(&ctx);
 }
@@ -188,6 +196,15 @@ pub const Parser = struct {
     /// HTTP/1.1 default. Cleared for HTTP/1.0 or an explicit `Connection: close`.
     keep_alive: bool = true,
 
+    /// Zero-copy slice of raw header lines (between request line and `\r\n\r\n`).
+    raw_headers: []const u8 = "",
+
+    /// Zero-copy slice of the request body (after `\r\n\r\n`).
+    body: []const u8 = "",
+
+    content_type: ?[]const u8 = null,
+    content_length: ?usize = null,
+
     pub fn init(buf: []u8) Parser {
         return Parser{ .buf = buf, .pos = 0, .len = buf.len };
     }
@@ -206,16 +223,44 @@ pub const Parser = struct {
         }
         var lines = std.mem.splitSequence(u8, rest, "\r\n");
         _ = lines.next();
+        const headers_start = lines.index orelse return;
+        var headers_end = rest.len;
+
         while (lines.next()) |line| {
-            if (line.len == 0) break;
-            if (line.len < 12) continue;
-            if (!std.ascii.startsWithIgnoreCase(line, "connection:")) continue;
-            const raw = std.mem.trim(u8, line["connection:".len..], " \t");
-            if (std.ascii.eqlIgnoreCase(raw, "close")) {
-                self.keep_alive = false;
-            } else if (std.ascii.eqlIgnoreCase(raw, "keep-alive")) {
-                self.keep_alive = true;
+            if (line.len == 0) {
+                // `lines.index` now points right after the empty line's `\r\n` (start of body)
+                if (lines.index) |body_start| {
+                    headers_end = if (body_start >= 4) body_start - 4 else headers_start;
+                    const body_slice = rest[body_start..];
+                    if (self.content_length) |cl| {
+                        self.body = if (cl <= body_slice.len) body_slice[0..cl] else body_slice;
+                    } else {
+                        self.body = body_slice;
+                    }
+                } else {
+                    headers_end = rest.len;
+                }
+                break;
             }
+            // Fast first-byte filter: only Connection, Content-Type, Content-Length start with 'c'/'C'
+            if (line.len < 12 or (line[0] | 0x20) != 'c') continue;
+            if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
+                const raw = std.mem.trim(u8, line["connection:".len..], " \t");
+                if (std.ascii.eqlIgnoreCase(raw, "close")) {
+                    self.keep_alive = false;
+                } else if (std.ascii.eqlIgnoreCase(raw, "keep-alive")) {
+                    self.keep_alive = true;
+                }
+            } else if (line.len >= 13 and std.ascii.startsWithIgnoreCase(line, "content-type:")) {
+                self.content_type = std.mem.trim(u8, line["content-type:".len..], " \t");
+            } else if (line.len >= 15 and std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                const raw = std.mem.trim(u8, line["content-length:".len..], " \t");
+                self.content_length = std.fmt.parseInt(usize, raw, 10) catch null;
+            }
+        }
+
+        if (headers_end >= headers_start) {
+            self.raw_headers = rest[headers_start..headers_end];
         }
     }
 
@@ -360,6 +405,16 @@ pub fn setCatcher(self: *Self, status: std.http.Status, handler: HandlerFn) anye
     try self.catchers.?.put(status, handler);
 }
 
+/// Register a custom 404 Not Found handler (Gin's `r.NoRoute`).
+pub fn noRoute(self: *Self, handler: HandlerFn) anyerror!void {
+    try self.setCatcher(.not_found, handler);
+}
+
+/// Register a custom 405 Method Not Allowed handler (Gin's `r.NoMethod`).
+pub fn noMethod(self: *Self, handler: HandlerFn) anyerror!void {
+    try self.setCatcher(.method_not_allowed, handler);
+}
+
 fn handleError(self: *Self, err: anyerror, ctx: *Context) anyerror!void {
     switch (err) {
         Route.RouteError.NotFound => {
@@ -377,12 +432,12 @@ fn handleError(self: *Self, err: anyerror, ctx: *Context) anyerror!void {
 }
 
 pub fn prepareContext(self: *Self, ctx: *Context) anyerror!void {
-    const route = try self.getRoute(ctx.request.method, ctx.request.target);
+    var matched_params: RouteTree.ParamList = .{};
+    const route = try self.matchRoute(ctx.request.method, ctx.request.target, &matched_params);
+    for (matched_params.slice()) |p| {
+        try ctx.params.put(p.name, .{ .name = p.name, .value = p.value });
+    }
     try route.handle(ctx);
-
-    // // TODO, COPY HANDLERS TO CTX
-    // ctx.handlers = route.handlers;
-    // try ctx.handlersProcess();
 }
 
 /// Return routes.
@@ -392,19 +447,55 @@ pub fn getRoutes(self: *Self) std.array_list.Managed(*Route) {
 }
 
 pub fn add(self: *Self, method: std.http.Method, path: []const u8, handler: HandlerFn) anyerror!void {
+    try self.addWithMiddlewares(method, path, &.{}, handler);
+}
+
+/// Register a route with an inline handler chain (Gin's `r.Handle(method, path, mw1, ..., handler)`).
+pub fn handle(self: *Self, method: std.http.Method, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    if (handlers.len == 0) return Route.RouteError.HandlersEmpty;
+    try self.addWithMiddlewares(method, path, handlers[0 .. handlers.len - 1], handlers[handlers.len - 1]);
+}
+
+pub fn getWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.handle(.GET, path, handlers);
+}
+pub fn postWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.handle(.POST, path, handlers);
+}
+pub fn putWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.handle(.PUT, path, handlers);
+}
+pub fn deleteWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.handle(.DELETE, path, handlers);
+}
+pub fn patchWith(self: *Self, path: []const u8, handlers: []const HandlerFn) anyerror!void {
+    try self.handle(.PATCH, path, handlers);
+}
+
+/// Register a route with additional route- or group-scoped middlewares placed
+/// after the router's global middlewares and before `handler`.
+pub fn addWithMiddlewares(
+    self: *Self,
+    method: std.http.Method,
+    path: []const u8,
+    extra_middlewares: []const HandlerFn,
+    handler: HandlerFn,
+) anyerror!void {
     // Must use the exact lookup: the CORS fallback would report an existing GET route
-    // as a match for OPTIONS and silently skip registering the OPTIONS route.
+    // as a match for OPTIONS and silently skip registering the OPTIONS route, and
+    // param matching would collide a static route with an existing `:param` route.
     _ = self.getRouteExact(method, path) catch {
         var handlers = std.array_list.Managed(HandlerFn).init(self.allocator);
         defer handlers.deinit();
         try handlers.appendSlice(self.middlewares.items);
+        if (extra_middlewares.len > 0) {
+            try handlers.appendSlice(extra_middlewares);
+        }
         try handlers.append(handler);
 
         const route = try Route.create(self.allocator, path, method, handlers.items);
         try self.addRoute(route);
     };
-
-    // try self.rebuild();
 }
 
 pub fn addAny(self: *Self, http_methods: []const std.http.Method, path: []const u8, handler: HandlerFn) anyerror!void {
@@ -430,9 +521,8 @@ fn insertRouteToRouteTree(self: *Self, route: *Route) anyerror!void {
     if (!rTree.isRouteExist(route)) {
         try rTree.routes.?.append(route);
     } else {
-        // If route already exists, we need to properly free the duplicate route
-        // But we should not call route.deinit() here because route might already be in the tree
-        // Instead, we should free the route's path if it's owned
+        // Duplicate route: release its handlers list, owned path, and struct.
+        route.handlers.deinit();
         if (route.path_owned) {
             self.allocator.free(route.path);
         }
@@ -481,46 +571,47 @@ fn getRouteTree(self: *Self, path: []const u8) anyerror!*RouteTree {
 }
 
 pub fn getRoute(self: *Self, method: std.http.Method, target: []const u8) anyerror!*Route {
-    return self.findRoute(method, target, true);
+    return self.findRouteWithParams(method, target, true, true, null);
 }
 
-/// Looks up a route without the CORS OPTIONS fallback, so callers that need to know
-/// whether a method is *actually* registered (such as `add`) are not told that an
-/// OPTIONS route exists just because a GET route does.
+/// Match a route (supporting exact, `:param`, and `*wildcard` segments) and
+/// optionally write captured path parameters into `out_params`.
+pub fn matchRoute(self: *Self, method: std.http.Method, target: []const u8, out_params: ?*RouteTree.ParamList) anyerror!*Route {
+    return self.findRouteWithParams(method, target, true, true, out_params);
+}
+
+/// Looks up a route without the CORS OPTIONS fallback or param/wildcard matching,
+/// so callers that need to know whether a method is *actually* registered at the
+/// exact pattern (such as `add`) are not told a route exists due to CORS fallback
+/// or a sibling `:param` route.
 fn getRouteExact(self: *Self, method: std.http.Method, target: []const u8) anyerror!*Route {
-    return self.findRoute(method, target, false);
+    return self.findRouteWithParams(method, target, false, false, null);
+}
+
+fn extractPath(target: []const u8) []const u8 {
+    if (std.mem.indexOfAny(u8, target, "?# ")) |pos| {
+        return target[0..pos];
+    }
+    return target;
 }
 
 /// `options_fallback` enables returning a path's GET route for an OPTIONS lookup,
 /// which keeps CORS preflight requests working during request handling.
-fn findRoute(
+/// `allow_dynamic` enables `:param` and `*wildcard` matching via `RouteTree.matchPath`.
+fn findRouteWithParams(
     self: *Self,
     method: std.http.Method,
     target: []const u8,
     options_fallback: bool,
+    allow_dynamic: bool,
+    out_params: ?*RouteTree.ParamList,
 ) anyerror!*Route {
-    // Optimized: For simple paths (no query string), extract path directly
-    // This avoids expensive URL parsing for common cases like "/plaintext"
-    const path: []const u8 = if (std.mem.indexOfScalar(u8, target, '?')) |_| blk: {
-        // Has query string, need to parse URL
-        var url = URL.init(.{ .allocator = self.allocator });
-        defer url.deinit();
-        const url_target = try url.parseUrl(target);
-        break :blk url_target.path;
-    } else blk: {
-        // No query string, path is the target (or target up to space/fragment)
-        // Handle cases like "GET /plaintext HTTP/1.1" -> "/plaintext"
-        if (std.mem.indexOfScalar(u8, target, ' ')) |space_pos| {
-            break :blk target[0..space_pos];
-        }
-        // Also handle fragments (though rare in HTTP requests)
-        if (std.mem.indexOfScalar(u8, target, '#')) |frag_pos| {
-            break :blk target[0..frag_pos];
-        }
-        break :blk target;
-    };
+    const path = extractPath(target);
 
-    const rTree = try self.getRouteTree(path);
+    const rTree: *RouteTree = if (allow_dynamic)
+        self.route_tree.matchPath(path, out_params) orelse return Route.RouteError.NotFound
+    else
+        try self.getRouteTree(path);
 
     if (rTree.routes) |*routes| {
         if (routes.items.len == 0) {
@@ -583,6 +674,7 @@ pub fn group(self: *Self, prefix: []const u8) anyerror!*RouterGroup {
         .router = self,
         .prefix = prefix_copy,
         .root = true,
+        .middlewares = std.array_list.Managed(HandlerFn).init(self.allocator),
     };
 
     return router_group;
@@ -645,9 +737,17 @@ pub inline fn staticDir(self: *Self, url: []const u8, dirpath: []const u8) anyer
     // Store URL to dirpath mapping
     try self.static_dirs.?.put(url, dirpath_copy);
 
-    // Register GET and HEAD handlers
+    // Register GET and HEAD handlers for exact path and wildcard subpaths
     try self.get(url, staticDirHandler);
     try self.head(url, staticDirHandler);
+
+    const wildcard_url = if (std.mem.endsWith(u8, url, "/"))
+        try std.fmt.allocPrint(self.allocator, "{s}*filepath", .{url})
+    else
+        try std.fmt.allocPrint(self.allocator, "{s}/*filepath", .{url});
+    defer self.allocator.free(wildcard_url);
+    try self.get(wildcard_url, staticDirWildcardHandler);
+    try self.head(wildcard_url, staticDirWildcardHandler);
 }
 
 // Static file handler - find file path through global mapping
@@ -662,6 +762,30 @@ fn staticDirHandler(ctx: *Context) anyerror!void {
     const router = current_router orelse return error.RouterNotSet;
     const dirpath = router.static_dirs.?.get(ctx.request.target) orelse return error.NotFound;
     try ctx.dir(dirpath, .{});
+}
+
+// Static directory wildcard handler - serves `<url>/*filepath` with path-traversal protection
+fn staticDirWildcardHandler(ctx: *Context) anyerror!void {
+    const router = current_router orelse return error.RouterNotSet;
+    const rel = ctx.param("filepath");
+    if (rel.len == 0 or std.mem.indexOf(u8, rel, "..") != null) {
+        return error.AccessDenied;
+    }
+
+    // Derive the registered prefix from `ctx.fullPath()` by stripping `/*filepath`
+    const full_pattern = ctx.fullPath();
+    const suffix = "/*filepath";
+    const prefix = if (std.mem.endsWith(u8, full_pattern, suffix))
+        full_pattern[0 .. full_pattern.len - suffix.len]
+    else
+        full_pattern;
+    const key = if (prefix.len == 0) "/" else prefix;
+    const dirpath = router.static_dirs.?.get(key) orelse return error.NotFound;
+
+    const clean_dir = std.mem.trimEnd(u8, dirpath, "/");
+    const full_file = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ clean_dir, rel });
+    defer ctx.allocator.free(full_file);
+    try ctx.file(full_file, .{});
 }
 
 fn checkPath(path: []const u8) anyerror!void {

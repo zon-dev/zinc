@@ -2,7 +2,7 @@
 
 Zinc is a web framework written in pure Zig with a focus on usability, security, and extensibility, built on [aio](https://github.com/zon-dev/aio) for asynchronous I/O.
 
-**:construction: It's still in active development. Not the fastest zig framework in the universe, but fast enough.**
+**:dart: The goal is to be readable to *HUAMANS*.**
 
 ## Features
 

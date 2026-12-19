@@ -1,4 +1,9 @@
 pub const Context = @import("zinc/context.zig");
+pub const Cookie = Context.Cookie;
+pub const ContextValue = Context.ContextValue;
+pub const FormFile = Context.FormFile;
+pub const MultipartForm = Context.MultipartForm;
+pub const Bound = Context.Bound;
 pub const Config = @import("zinc/config.zig");
 pub const Catchers = @import("zinc/catchers.zig");
 pub const Engine = @import("zinc/engine.zig");
@@ -10,6 +15,8 @@ pub const Router = @import("zinc/router.zig");
 pub const Headers = @import("zinc/headers.zig");
 pub const HandlerFn = @import("zinc/handler.zig").HandlerFn;
 pub const Middleware = @import("zinc/middleware.zig");
+pub const BasicAuthAccount = Middleware.BasicAuthAccount;
+pub const CorsConfig = Middleware.CorsConfig;
 pub const RouterGroup = @import("zinc/routergroup.zig");
 pub const RouteTree = @import("zinc/routetree.zig").RouteTree;
 

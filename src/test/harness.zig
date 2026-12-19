@@ -173,6 +173,7 @@ pub fn routeCount(router: *Router) usize {
 /// Run a route's handler chain without writing to a socket.
 /// `Route.handle` also calls `ctx.doRequest`, which needs a live connection.
 pub fn runChain(ctx: *Context, route: *Route) !void {
+    ctx.full_path = route.path;
     ctx.handlers = route.handlers;
     try ctx.handlersProcess();
 }
@@ -304,7 +305,11 @@ pub const App = struct {
             try tc.ctx.request.setHeader(h.name, h.value);
         }
 
-        const route = try self.router.getRoute(spec.method, spec.target);
+        var matched_params: RouteTree.ParamList = .{};
+        const route = try self.router.matchRoute(spec.method, spec.target, &matched_params);
+        for (matched_params.slice()) |p| {
+            try tc.ctx.params.put(p.name, .{ .name = p.name, .value = p.value });
+        }
         try runChain(tc.ctx, route);
         return .{ .ctx = tc.ctx };
     }

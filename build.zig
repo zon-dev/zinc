@@ -30,11 +30,10 @@ pub fn build(b: *std.Build) void {
     unit_tests.root_module.addImport("aio", aio_dep.module("aio"));
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    // `addRunArtifact` puts tests in server mode (stdio = zig_test). Results
+    // `addRunArtifact` puts tests in server mode (stdio = .protocol). Results
     // then only appear in `zig build --summary`, whose default is `failures` —
     // so a fully green run prints nothing. Inherit the default test runner's
     // terminal output instead ("All N tests passed.").
-    run_unit_tests.test_runner_mode = false;
     run_unit_tests.stdio = .inherit;
 
     const test_step = b.step("test", "Run unit tests");
@@ -56,7 +55,6 @@ pub fn build(b: *std.Build) void {
     perf_tests.root_module.addImport("aio", aio_dep.module("aio"));
 
     const run_perf_tests = b.addRunArtifact(perf_tests);
-    run_perf_tests.test_runner_mode = false;
     run_perf_tests.stdio = .inherit;
 
     const perf_step = b.step("perf", "Run performance regression tests (ReleaseFast)");

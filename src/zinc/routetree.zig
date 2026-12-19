@@ -18,6 +18,37 @@ pub const RouteTree = struct {
 
     is_wildcard: bool = false, // To mark if this node is a wildcard (like `*`)
     param_name: ?[]const u8 = null, // To store the parameter name (like `:name`)
+    /// Non-owning fast-path pointers to the parameter (`:name`) and wildcard (`*`)
+    /// children of this node. The nodes are still owned by `children` so `destroy()`
+    /// frees each child exactly once.
+    param_child: ?*RouteTree = null,
+    wildcard_child: ?*RouteTree = null,
+    /// True when more than one distinct `:param` name exists under this node
+    /// (e.g. `/users/:id` and `/users/:userId/posts/:postId`).
+    has_multiple_params: bool = false,
+
+    pub const MatchedParam = struct {
+        name: []const u8,
+        value: []const u8,
+    };
+
+    pub const max_params = 16;
+
+    pub const ParamList = struct {
+        items: [max_params]MatchedParam = undefined,
+        len: usize = 0,
+
+        pub inline fn slice(self: *const ParamList) []const MatchedParam {
+            return self.items[0..self.len];
+        }
+
+        pub inline fn push(self: *ParamList, name: []const u8, value: []const u8) void {
+            if (self.len < max_params) {
+                self.items[self.len] = .{ .name = name, .value = value };
+                self.len += 1;
+            }
+        }
+    };
 
     pub fn init(self: RouteTree) anyerror!*RouteTree {
         const allocator = self.allocator;
@@ -123,10 +154,11 @@ pub const RouteTree = struct {
 
         switch (segment[0]) {
             '*' => {
-                // Wildcard segment (e.g., "*")
+                // Wildcard segment (e.g., "*" or "*filepath")
+                const wildcard_name: ?[]const u8 = if (segment.len > 1) segment[1..] else null;
                 next_node = self.children.?.get("*");
                 if (next_node == null) {
-                    next_node = try self.createChild(segment, full_path, true, null);
+                    next_node = try self.createChild(segment, full_path, true, wildcard_name);
                 }
             },
             ':' => {
@@ -167,8 +199,14 @@ pub const RouteTree = struct {
         // Insert the new node into the current node's children
         if (is_wildcard) {
             try self.children.?.put("*", new_node);
+            self.wildcard_child = new_node;
         } else if (param_name) |name| {
             try self.children.?.put(name, new_node);
+            if (self.param_child == null) {
+                self.param_child = new_node;
+            } else {
+                self.has_multiple_params = true;
+            }
         } else {
             try self.children.?.put(segment, new_node);
         }
@@ -305,6 +343,162 @@ pub const RouteTree = struct {
             }
         }
         return current; // Return the found node
+    }
+
+    /// Match a request path against the trie with priority:
+    ///   1. exact static segment
+    ///   2. named parameter (`:name`)
+    ///   3. wildcard (`*` or `*name`)
+    ///
+    /// Fast path: pure static routes walk iteratively with zero recursion and
+    /// zero stack copies. Dynamic routes fall back to `matchSegments` with
+    /// backtracking and write captured params into `out_params` (if provided).
+    pub fn matchPath(self: *RouteTree, path: []const u8, out_params: ?*ParamList) ?*RouteTree {
+        if (out_params) |p| p.len = 0;
+
+        // Iterative fast path for static routes (the common benchmark & API path)
+        var current = self;
+        var pos: usize = 0;
+        while (pos < path.len and path[pos] == '/') : (pos += 1) {}
+        if (pos == path.len) {
+            return current;
+        }
+
+        var has_dynamic_ancestor = (current.param_child != null or current.wildcard_child != null);
+        var fast_ok = true;
+        var cur_pos = pos;
+
+        while (cur_pos < path.len) {
+            const seg_end = std.mem.indexOfScalarPos(u8, path, cur_pos, '/') orelse path.len;
+            const segment = path[cur_pos..seg_end];
+            cur_pos = seg_end;
+            while (cur_pos < path.len and path[cur_pos] == '/') : (cur_pos += 1) {}
+
+            if (current.children) |children| {
+                if (children.get(segment)) |child| {
+                    if (!child.is_wildcard and child.param_name == null) {
+                        current = child;
+                        if (current.param_child != null or current.wildcard_child != null) {
+                            has_dynamic_ancestor = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            fast_ok = false;
+            break;
+        }
+
+        if (fast_ok and hasRoutes(current)) {
+            return current;
+        }
+
+        // Only run backtracking search if there are dynamic nodes along the trie.
+        if (!fast_ok or has_dynamic_ancestor or current.wildcard_child != null) {
+            if (out_params) |p| p.len = 0;
+            return matchSegments(self, path[pos..], out_params);
+        }
+
+        return null;
+    }
+
+    fn trimLeadingSlashes(path: []const u8) []const u8 {
+        var i: usize = 0;
+        while (i < path.len and path[i] == '/') : (i += 1) {}
+        return path[i..];
+    }
+
+    inline fn hasRoutes(node: *const RouteTree) bool {
+        if (node.routes) |routes| {
+            return routes.items.len > 0;
+        }
+        return false;
+    }
+
+    fn matchSegments(node: *RouteTree, rest: []const u8, out_params: ?*ParamList) ?*RouteTree {
+        if (rest.len == 0) {
+            if (hasRoutes(node)) {
+                return node;
+            }
+            // Allow trailing wildcard like `/files/*filepath` to match `/files/` with empty value
+            if (node.wildcard_child) |wc| {
+                if (hasRoutes(wc)) {
+                    if (out_params) |p| {
+                        if (wc.param_name) |pname| p.push(pname, "");
+                    }
+                    return wc;
+                }
+            }
+            return null;
+        }
+
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const segment = if (slash) |idx| rest[0..idx] else rest;
+        const next_rest = if (slash) |idx| trimLeadingSlashes(rest[idx + 1 ..]) else "";
+
+        // 1. Exact static child (ignore param/wildcard entries stored under their name/star)
+        if (node.children) |children| {
+            if (children.get(segment)) |child| {
+                if (!child.is_wildcard and child.param_name == null) {
+                    if (matchSegments(child, next_rest, out_params)) |found| {
+                        return found;
+                    }
+                }
+            }
+        }
+
+        // 2. Named parameter child (`:name`)
+        if (node.has_multiple_params) {
+            if (node.children) |children| {
+                var it = children.valueIterator();
+                while (it.next()) |child_ptr| {
+                    const pchild = child_ptr.*;
+                    if (pchild.is_wildcard or pchild.param_name == null) continue;
+                    const saved_len = if (out_params) |p| p.len else 0;
+                    if (out_params) |p| {
+                        p.push(pchild.param_name.?, segment);
+                    }
+                    if (matchSegments(pchild, next_rest, out_params)) |found| {
+                        return found;
+                    }
+                    if (out_params) |p| p.len = saved_len;
+                }
+            }
+        } else if (node.param_child) |pchild| {
+            const saved_len = if (out_params) |p| p.len else 0;
+            if (out_params) |p| {
+                if (pchild.param_name) |pname| p.push(pname, segment);
+            }
+            if (matchSegments(pchild, next_rest, out_params)) |found| {
+                return found;
+            }
+            if (out_params) |p| p.len = saved_len;
+        }
+
+        // 3. Wildcard child (`*` or `*name`)
+        if (node.wildcard_child) |wc| {
+            const saved_len = if (out_params) |p| p.len else 0;
+            // If wildcard has deeper children (e.g. `/orders/*/details`), try matching one segment first.
+            if (next_rest.len > 0 and wc.children != null and wc.children.?.count() > 0) {
+                if (out_params) |p| {
+                    if (wc.param_name) |pname| p.push(pname, segment);
+                }
+                if (matchSegments(wc, next_rest, out_params)) |found| {
+                    return found;
+                }
+                if (out_params) |p| p.len = saved_len;
+            }
+
+            // Catch-all wildcard captures the entire remaining path.
+            if (hasRoutes(wc)) {
+                if (out_params) |p| {
+                    if (wc.param_name) |pname| p.push(pname, rest);
+                }
+                return wc;
+            }
+        }
+
+        return null;
     }
 
     pub fn findWithWildcard(self: *RouteTree, path: []const u8) ?*RouteTree {

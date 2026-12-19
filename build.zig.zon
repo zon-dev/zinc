@@ -2,7 +2,7 @@
     .name = .zinc,
     .version = "0.3.0-beta.1",
     .fingerprint = 0x4d051980cd34bdb8,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .url = .{
             .url = "https://github.com/zon-dev/url/archive/refs/tags/0.2.0-alpha.2.zip",

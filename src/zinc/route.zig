@@ -130,6 +130,7 @@ pub fn getHandler(self: *Route) HandlerFn {
 }
 
 pub fn handle(self: *Route, ctx: *Context) anyerror!void {
+    ctx.full_path = self.path;
     ctx.handlers = self.handlers;
     try ctx.handle();
 }
